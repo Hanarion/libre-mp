@@ -9,9 +9,9 @@ use serde::Serialize;
 
 use crate::capture::{self, FrameGrabber};
 use crate::protocol::{self, VideoTile, KEYFRAME_TILES};
-use crate::{STREAM_H, STREAM_W};
+use crate::{JPEG_QUALITY, STREAM_H, STREAM_W};
 
-const TARGET_FPS: u64 = 24;
+const TARGET_FPS: u64 = 30; // partials+meta-once survive 15fps on real EB-14xx; trying 30. Full frames self-limit by encode time anyway.
 // silent audio slice cadence on aux channel, same as windows client
 const AUDIO_SLICE: Duration = Duration::from_millis(100);
 // whole picture resent this often, so any lost part heals fast
@@ -158,6 +158,13 @@ enum Plan {
 fn stream(client: &mut protocol::EpsonClient, grabber: &mut dyn FrameGrabber, running: &AtomicBool, full_only: bool) -> String {
     let my_ip = client.my_ip;
     let frame_budget = Duration::from_micros(1_000_000 / TARGET_FPS);
+
+    // Adaptive controller: chase the best quality/pace the link allows.
+    //   pressure (slow TCP send, fat frames) -> lower jpeg quality, slow down
+    //   sustained health (fast sends)        -> raise quality, speed back up
+    let mut quality: i32 = JPEG_QUALITY;
+    let mut interval = frame_budget;
+    let mut fast_streak: u32 = 0;
     let mut last_audio = Instant::now();
     let mut last_heartbeat = Instant::now();
     let mut last_full = Instant::now();
@@ -206,24 +213,50 @@ fn stream(client: &mut protocol::EpsonClient, grabber: &mut dyn FrameGrabber, ru
                 last_full = Instant::now();
                 let jpegs: Vec<Vec<u8>> = KEYFRAME_TILES
                     .iter()
-                    .map(|&(x, y, w, h)| capture::encode_tile(&screen, x, y, w, h))
+                    .map(|&(x, y, w, h)| capture::encode_tile_q(&screen, x, y, w, h, quality))
                     .collect();
                 let tiles: Vec<VideoTile> = KEYFRAME_TILES
                     .iter()
                     .zip(&jpegs)
-                    .map(|(&(x, y, w, h), jpeg)| VideoTile { jpeg, x, y, w, h })
+                    .map(|(&(x, y, w, h), jpeg)| VideoTile { jpeg: Some(jpeg), x, y, w, h })
                     .collect();
-                Some(protocol::build_video_frame(my_ip, &tiles, true))
+                // ScreenFormat goes out ONCE per session (the app re-sends it
+                // only on geometry change); re-sending re-inits the display
+                // and the picture visibly blinks.
+                Some(protocol::build_video_frame(my_ip, &tiles, sent == 0))
             }
             Plan::Partial(rects) => {
-                let jpegs: Vec<Vec<u8>> = rects
+                // Partial frame: ONLY the keyframe-aligned tiles that
+                // intersect a dirty rect, each as a full JPEG record with
+                // an explicit length. Unchanged tiles are omitted entirely
+                // (count == records sent). Zero-payload "reuse" records are
+                // NOT valid here - the projector derives a raw record's
+                // payload size from its rect, so a stub desyncs the parser
+                // and the connection resets a few frames later.
+                let hits = |tx: u16, ty: u16, tw: u16, th: u16| {
+                    rects.iter().any(|r| {
+                        (tx as u32) < (r.x as u32 + r.w as u32)
+                            && (r.x as u32) < (tx as u32 + tw as u32)
+                            && (ty as u32) < (r.y as u32 + r.h as u32)
+                            && (r.y as u32) < (ty as u32 + th as u32)
+                    })
+                };
+                let jpegs: Vec<Option<Vec<u8>>> = KEYFRAME_TILES
                     .iter()
-                    .map(|r| capture::encode_tile(&screen, r.x, r.y, r.w, r.h))
+                    .map(|&(x, y, w, h)| {
+                        if hits(x, y, w, h) {
+                            Some(capture::encode_tile_q(&screen, x, y, w, h, quality))
+                        } else {
+                            None
+                        }
+                    })
                     .collect();
-                let tiles: Vec<VideoTile> = rects
+                let tiles: Vec<VideoTile> = KEYFRAME_TILES
                     .iter()
                     .zip(&jpegs)
-                    .map(|(r, jpeg)| VideoTile { jpeg, x: r.x, y: r.y, w: r.w, h: r.h })
+                    .filter_map(|(&(x, y, w, h), j)| {
+                        j.as_deref().map(|j| VideoTile { jpeg: Some(j), x, y, w, h })
+                    })
                     .collect();
                 Some(protocol::build_video_frame(my_ip, &tiles, false))
             }
@@ -234,16 +267,41 @@ fn stream(client: &mut protocol::EpsonClient, grabber: &mut dyn FrameGrabber, ru
             if let Err(e) = protocol::send_frame(&mut client.s_video, frame) {
                 return format!("{e}");
             }
+            let send_ms = t0.elapsed().saturating_sub(t_encode).as_millis();
             sent += 1;
+
+            // --- adapt ---
+            if send_ms > 60 || frame.len() > 280_000 {
+                // link pushing back: soften quality, and if the socket itself
+                // is slow, widen the frame interval too
+                quality = (quality - 8).max(55);
+                fast_streak = 0;
+                if send_ms > 150 {
+                    interval = (interval * 5 / 4).min(Duration::from_millis(200));
+                }
+            } else if send_ms < 10 {
+                fast_streak += 1;
+                if fast_streak >= 45 {
+                    // ~1.5s of healthy sends: creep back toward max quality/pace
+                    fast_streak = 0;
+                    quality = (quality + 4).min(92);
+                    interval = (interval * 4 / 5).max(frame_budget);
+                }
+            } else {
+                fast_streak = 0;
+            }
+
             if sent <= 5 || sent.is_multiple_of(100) {
                 let total_ms = t0.elapsed().as_millis().max(1);
                 eprintln!(
-                    "  Frame {sent}: {} cap={}ms enc={}ms send={}ms ({}KB)",
+                    "  Frame {sent}: {} cap={}ms enc={}ms send={}ms ({}KB) [q{} @ {:.0}fps]",
                     match &plan { Plan::Partial(r) => format!("{} part(s)", r.len()), _ => "full".into() },
                     t_capture.as_millis(),
                     (t_encode - t_capture).as_millis(),
-                    total_ms.saturating_sub(t_encode.as_millis()),
+                    send_ms,
                     frame.len() / 1024,
+                    quality,
+                    1000.0 / interval.as_millis().max(1) as f64,
                 );
                 // all black almost always = os blocked capture (bars are black anyway, so check all)
                 if screen.iter().all(|&b| b == 0) {
@@ -256,8 +314,8 @@ fn stream(client: &mut protocol::EpsonClient, grabber: &mut dyn FrameGrabber, ru
         prev = Some(screen);
 
         let elapsed = t0.elapsed();
-        if elapsed < frame_budget {
-            std::thread::sleep(frame_budget - elapsed);
+        if elapsed < interval {
+            std::thread::sleep(interval - elapsed);
         }
     }
     "Stopped".to_string()

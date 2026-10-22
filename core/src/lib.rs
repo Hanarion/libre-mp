@@ -13,8 +13,8 @@ pub mod qr;
 pub mod session;
 
 // stream width epson wants
-pub const STREAM_W: u32 = 1024;
+pub const STREAM_W: u32 = 1920;
 // stream height epson wants
-pub const STREAM_H: u32 = 768;
-// jpeg quality for cast. 90 keeps text clean, frame ~100KB; lower if projector link chokes
-pub const JPEG_QUALITY: i32 = 90;
+pub const STREAM_H: u32 = 1080;
+// jpeg quality for cast. 80 keeps text readable at 1080p without choking the link
+pub const JPEG_QUALITY: i32 = 80;

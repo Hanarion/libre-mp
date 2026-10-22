@@ -514,20 +514,23 @@ pub fn send_frame(stream: &mut TcpStream, data: &[u8]) -> io::Result<()> {
 // 46-byte display config from windows capture, sent with whole frames. bytes 24..36 = pc 1600x900, picture box (0, 96, 1024, 576).
 // RESEARCHLAB ignores the box (shows whole frame); changing these bytes never helped on hardware, so keep windows bytes
 const META_DISPLAY_CONFIG: [u8; 46] = [
-    0xcc, 0x00, 0x00, 0x00, 0x04, 0x00, 0x03, 0x00,
+    0xcc, 0x00, 0x00, 0x00, 0x07, 0x80, 0x04, 0x38,
     0x20, 0x20, 0x00, 0x01, 0xff, 0x00, 0xff, 0x00,
     0xff, 0x00, 0x10, 0x08, 0x00, 0x00, 0x00, 0x00,
-    0x06, 0x40, 0x03, 0x84, 0x00, 0x00, 0x00, 0x60,
-    0x04, 0x00, 0x02, 0x40, 0x00, 0x00, 0x00, 0x00,
+    0x07, 0x80, 0x04, 0x38, 0x00, 0x00, 0x00, 0x00,
+    0x07, 0x80, 0x04, 0x38, 0x00, 0x00, 0x00, 0x00,
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 ];
 
 // windows 1024x768 whole-frame tiles: (x, y, w, h)
-pub const KEYFRAME_TILES: [(u16, u16, u16, u16); 4] = [(0, 0, 624, 416), (624, 0, 400, 416), (0, 416, 624, 352), (624, 416, 400, 352)];
+pub const KEYFRAME_TILES: [(u16, u16, u16, u16); 4] = [(0, 0, 960, 540), (960, 0, 960, 540), (0, 540, 960, 540), (960, 540, 960, 540)];
 
-// one jpeg tile + place (16-byte descriptor on wire)
+// one tile + place. jpeg = Some -> 16-byte Tight record + JPEG data;
+// jpeg = None -> bare 12-byte "copy/reuse" record (rect only, no payload),
+// telling the projector to keep what it already has there. Partial frames
+// must still list EVERY tile: changed ones as JPEG, unchanged as reuse.
 pub struct VideoTile<'a> {
-    pub jpeg: &'a [u8],
+    pub jpeg: Option<&'a [u8]>,
     pub x: u16,
     pub y: u16,
     pub w: u16,
@@ -562,9 +565,17 @@ pub fn build_video_frame(my_ip: Ipv4Addr, tiles: &[VideoTile], with_meta: bool) 
         payload.extend_from_slice(&t.y.to_be_bytes());
         payload.extend_from_slice(&t.w.to_be_bytes());
         payload.extend_from_slice(&t.h.to_be_bytes());
-        payload.extend_from_slice(&0x0000_0007u32.to_be_bytes()); // flags
-        payload.extend_from_slice(&jpeg_len_tag(t.jpeg.len()));
-        payload.extend_from_slice(t.jpeg);
+        match t.jpeg {
+            Some(j) => {
+                payload.extend_from_slice(&0x0000_0007u32.to_be_bytes()); // flags
+                payload.extend_from_slice(&jpeg_len_tag(j.len()));
+                payload.extend_from_slice(j);
+            }
+            None => {
+                // copy/reuse record: rect + 4 zero bytes, no marker, no payload
+                payload.extend_from_slice(&0u32.to_be_bytes());
+            }
+        }
     }
 
     // jpeg eprd header (size be)

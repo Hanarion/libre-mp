@@ -333,11 +333,10 @@ pub fn detect_grabber() -> Result<Box<dyn FrameGrabber>, String> {
 
 // ─── bgra resize ────────────────────────────────────────────────────────────
 
-// frame part projector really shows: it cuts ~5.5% off every edge (overscan, seen in grid photo of RESEARCHLAB)
-pub const VISIBLE: (u32, u32, u32, u32) = (56, 42, 912, 684);
-// projector shows the 4:3 frame stretched to 16:9, so one frame pixel looks 4/3 wide (circle test).
-// ponytail: both measured on RESEARCHLAB only; make them a per-projector setting if another projector differs
-const PIXEL_ASPECT: (u64, u64) = (4, 3);
+// frame part projector really shows: full 1920x1080 stream, no emulator overscan inset
+pub const VISIBLE: (u32, u32, u32, u32) = (0, 0, 1920, 1080);
+// square pixels
+const PIXEL_ASPECT: (u64, u64) = (1, 1);
 
 // where sw x sh screen sits in stream frame so it looks right on the wall: inside visible part, centered, even edges.
 // 16:9 screen fills all of it (stretched in frame, undone by projector)
@@ -415,10 +414,15 @@ fn extract_tile(screen: &[u8], x: u16, y: u16, w: u16, h: u16) -> Vec<u8> {
 
 // one tile to jpeg at fixed quality (4:2:0, projector wants it). big frame just sends slower, tcp paces it
 pub fn encode_tile(screen: &[u8], x: u16, y: u16, w: u16, h: u16) -> Vec<u8> {
+    encode_tile_q(screen, x, y, w, h, JPEG_QUALITY)
+}
+
+// one tile at caller-chosen jpeg quality (adaptive streaming)
+pub fn encode_tile_q(screen: &[u8], x: u16, y: u16, w: u16, h: u16, quality: i32) -> Vec<u8> {
     let cw = (w as u32).min(STREAM_W - (x as u32).min(STREAM_W.saturating_sub(1)));
     let ch = (h as u32).min(STREAM_H - (y as u32).min(STREAM_H.saturating_sub(1)));
     let rgb_buf = extract_tile(screen, x, y, w, h);
-    encode_jpeg(&rgb_buf, cw, ch, JPEG_QUALITY).unwrap_or_default()
+    encode_jpeg(&rgb_buf, cw, ch, quality).unwrap_or_default()
 }
 
 // ─── windows gdi capture ────────────────────────────────────────────────────
